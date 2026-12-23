@@ -9,50 +9,60 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from typing import List, Tuple, Optional, Sequence
+from sqlalchemy import text
 
 from sklearn.preprocessing import PowerTransformer
 
-from src.config import get_settings
+from src.etl import get_engine
+from src.config import DBConfig, get_settings
 settings = get_settings()
+DATA_LAKE_DIR = settings.data_lake_dir
+DEFAULT_INTERVAL = settings.default_interval
+
+# File management
+
+def retrieve_prices(
+    symbol: str,
+    interval: str = DEFAULT_INTERVAL,
+    table_name: str = "prices",
+    db_config: Optional[DBConfig] = None,
+) -> pd.DataFrame:
+    """Retrieve cleaned OHLCV prices for a single symbol and interval from PostgreSQL."""
+    cfg = db_config or settings.db
+    engine = get_engine(cfg)
+    schema = cfg.schema
+
+    query = text(
+        f"""
+        SELECT *
+        FROM "{schema}"."{table_name}"
+        WHERE symbol = :symbol AND interval = :interval
+        ORDER BY date ASC
+        """
+    )
+
+    with engine.connect() as conn:
+        df = pd.read_sql_query(
+            query,
+            conn,
+            params={"symbol": symbol.upper(), "interval": interval},
+            parse_dates=["date"],
+        )
+
+    return df
 
 
-# Manejo de datos
 
-def cargar_precios(
-        simbolo:str,
-        intervalo:str=intervalo_defecto
-)->pd.DataFrame:
-    fichero_precios = Path(carpeta_datos) / f'{simbolo}/precios_{simbolo}_{intervalo}.parquet'
-    try:
-        df = pd.read_parquet(fichero_precios)
-        return df
-    except FileNotFoundError:
-        print(f"Error: El archivo '{fichero_precios}' no existe en la ruta especificada.")
-        return pd.DataFrame()
-    
-    except Exception as e:
-        print(f"Ocurrió un error al leer el archivo Parquet: {e}")
-        return pd.DataFrame()
-
-
-def guardar_datos(
+def save_clean_data(
         df:pd.DataFrame,
-        simbolo:str,
-        intervalo:str,
-        cols_exclude:list[str] | None = None
+        symbol:str,
+        interval:str
         ):
-    fichero = Path(carpeta_datos) / f"{simbolo}/datos_depurados_{simbolo}_{intervalo}.parquet"
+    file = Path(DATA_LAKE_DIR) / f'{symbol} /{symbol}_{interval}_clean.parquet'
+    file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Asegurar que el directorio exista
-    fichero.parent.mkdir(parents=True, exist_ok=True)
-
-    df.to_parquet(fichero)
-    print(f'Fichero guardado correctamente en {Path(fichero)}')
-
-    if cols_exclude:
-        df_cols_exclude = pd.DataFrame(cols_exclude, columns=['Columna'])
-        fichero_exclude = Path(carpeta_datos) / "cols_exclude.csv"
-        df_cols_exclude.to_csv(fichero_exclude, index=False, encoding="utf-8", header=False)
+    df.to_parquet(file)
+    print(f'Clean data file saved in {Path(file)}')
 
 
 # Feature Engineering
@@ -273,24 +283,14 @@ def categorizar_en_cuantiles(
 
     return df_out, df_bins
 
-'''
-Bloque principal
+# Execute the preprocess phase
 
-Ejecucion desde el terminal:
-python -m src.transform
-
-Para transformar un ticker diferente a SPY (Ej: NVDA):
-python -m src.transform --simbolo NVDA
-
-Para intervalo distinto a '1d' (Ej: 1wk):
-python -m src.transform --intervalo 1wk
-'''
-def main(
-        simbolo:str,
-        intervalo:str
+def run_preprocess(
+        symbol:str,
+        interval:str="1d"
 ):
     # Cargar fichero de precios    
-    df = cargar_precios(simbolo=simbolo, intervalo=intervalo)
+    df = retrieve_prices(symbol=symbol, interval=interval)
 
     # Feature Engineering
 
@@ -431,24 +431,12 @@ def main(
     # Eliminar valores missings iniciales
     df = df.dropna()
 
+    # Drop absolute columns
+    df = df.drop(columns=cols_absolutas)
+
     df.info()
-    guardar_datos(
+    save_clean_data(
         df=df, 
-        simbolo=simbolo, 
-        intervalo=intervalo, 
-        cols_exclude=cols_absolutas
+        symbol=symbol, 
+        interval=interval
         )
-
-
-def entrypoint_transform(argv: Sequence[str] | None = None):
-    """Punto de entrada de línea de comandos."""
-    parser = get_base_parser()
-
-    # parse_known_args retorna (args_conocidos, lista_de_no_reconocidos)
-    args, _ = parser.parse_known_args(argv)
-    
-    # Ejecuta la lógica central con los argumentos parseados
-    return main(simbolo=args.simbolo, intervalo=args.intervalo)
-
-if __name__ == "__main__":
-    entrypoint_transform()

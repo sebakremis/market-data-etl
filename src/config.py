@@ -47,18 +47,15 @@ def get_settings() -> Settings:
     """
     db_config = DBConfig(
         host=_get_required_env("DB_HOST"),
-        port=int(os.getenv("DB_PORT", "5432")),
+        port=int(_get_required_env("DB_PORT")),
         name=_get_required_env("DB_NAME"),
         user=_get_required_env("DB_USER"),
         password=_get_required_env("DB_PASSWORD"),
-        schema=os.getenv("DB_SCHEMA", "byma_options"),
+        schema=_get_required_env("DB_SCHEMA"),
     )
 
     data_lake_dir = Path(_get_required_env("DATA_LAKE_DIR")).expanduser().resolve()
-    if not data_lake_dir.exists():
-        raise FileNotFoundError(
-            f"Route to datalake dir does not exist: {data_lake_dir}"
-        )
+    data_lake_dir.mkdir(parents=True, exist_ok=True)
 
     default_interval = _get_required_env("DEFAULT_INTERVAL")
     default_start_date = _get_required_env("DEFAULT_START_DATE")

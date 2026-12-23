@@ -17,15 +17,13 @@ DEFAULT_START_DATE = settings.default_start_date
 
 
 def extract_prices(
-    symbol: str = "GGAL",
+    symbol: str = "SPY",
     interval: str = DEFAULT_INTERVAL,
     start_date: str = DEFAULT_START_DATE,
-    end_date: Optional[str] = None,
-    byma_prices: bool = False,
+    end_date: Optional[str] = None
 ) -> pd.DataFrame:
     """Extract adjusted OHLCV prices from yfinance."""
-    ticker_symbol = f"{symbol}.BA" if byma_prices and not symbol.upper().endswith(".BA") else symbol
-    ticker = yf.Ticker(ticker_symbol)
+    ticker = yf.Ticker(symbol)
     df = ticker.history(
         start=start_date,
         end=end_date,
@@ -97,7 +95,7 @@ def clean_prices(
     return cleaned[existing_cols]
 
 
-def _get_engine(db_config: DBConfig):
+def get_engine(db_config: DBConfig):
     """Build SQLAlchemy engine for PostgreSQL using DBConfig."""
     url = (
         f"postgresql+psycopg2://{db_config.user}:{db_config.password}"
@@ -142,7 +140,7 @@ def load_prices(
 
     cfg = db_config or settings.db
     _ensure_database_exists(cfg)
-    engine = _get_engine(cfg)
+    engine = get_engine(cfg)
     schema = cfg.schema
 
     symbols = df["symbol"].unique().tolist()
@@ -191,21 +189,19 @@ def load_prices(
 
 
 def run_etl(
-    symbol: str = "GGAL",
+    symbol: str = "SPY",
     interval: str = DEFAULT_INTERVAL,
     start_date: str = DEFAULT_START_DATE,
     end_date: Optional[str] = None,
-    byma_prices: bool = False,
     table_name: str = "prices",
 ) -> int:
     """Execute the full Extract -> Clean -> Load pipeline."""
-    ticker_symbol = f"{symbol}.BA" if byma_prices and not symbol.upper().endswith(".BA") else symbol
+    ticker_symbol = symbol.upper()
     raw_df = extract_prices(
         symbol=ticker_symbol,
         interval=interval,
         start_date=start_date,
-        end_date=end_date,
-        byma_prices=False,  # suffix already applied above
+        end_date=end_date
     )
     cleaned_df = clean_prices(raw_df, symbol=ticker_symbol, interval=interval)
     return load_prices(cleaned_df, table_name=table_name)
