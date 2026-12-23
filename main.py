@@ -1,12 +1,12 @@
 '''
 main.py
 
-Modulo principal para ejecutar el flujo completo
+Main app for executing the complete pipe.
 '''
 import argparse
 
-from src.extract import main as extraer
-from src.transform import main as transformar
+from etl import main as extraer
+from preprocessing import main as transformar
 from src.cat_modeling import main as modelar, get_parser as parser_modelado
 
 tickers_watchlist = [

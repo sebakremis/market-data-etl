@@ -15,7 +15,7 @@ from sklearn.inspection import permutation_importance
 from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import StratifiedKFold, cross_validate
 
-from src.transform import categorizar_en_cuantiles
+from preprocessing import categorizar_en_cuantiles
 from src.config import carpeta_datos, intervalo_defecto
 from src.cli import get_base_parser
 

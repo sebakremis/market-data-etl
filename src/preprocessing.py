@@ -1,7 +1,8 @@
 '''
-src/transform.py
+src/preprocessing.py
 
-Modulo de la fase de transformacion
+Module for the preprocessing phase. 
+Includes statistical transformations and feature engineering.
 
 '''
 import pandas as pd
@@ -11,8 +12,8 @@ from typing import List, Tuple, Optional, Sequence
 
 from sklearn.preprocessing import PowerTransformer
 
-from src.config import carpeta_datos, intervalo_defecto
-from src.cli import get_base_parser
+from src.config import get_settings
+settings = get_settings()
 
 
 # Manejo de datos
