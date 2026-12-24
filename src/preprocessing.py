@@ -24,19 +24,39 @@ DEFAULT_INTERVAL = settings.default_interval
 def retrieve_prices(
     symbol: str,
     interval: str = DEFAULT_INTERVAL,
-    table_name: str = "prices",
+    view_name: str = "prices_adjusted",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    include_raw_cols: bool = False,
     db_config: Optional[DBConfig] = None,
 ) -> pd.DataFrame:
-    """Retrieve cleaned OHLCV prices for a single symbol and interval from PostgreSQL."""
+    """Retrieve adjusted OHLCV prices for a symbol from the prices_adjusted view."""
     cfg = db_config or settings.db
     engine = get_engine(cfg)
     schema = cfg.schema
 
+    if include_raw_cols:
+        cols = "date, open, high, low, close, volume, close_raw, volume_raw, dividends, stock_splits, capital_gains"
+    else:
+        cols = "date, open, high, low, close, volume"
+
+    conditions = ["symbol = :symbol", "interval = :interval"]
+    params = {"symbol": symbol.upper(), "interval": interval}
+
+    if start_date is not None:
+        conditions.append("date >= :start_date")
+        params["start_date"] = start_date
+    if end_date is not None:
+        conditions.append("date <= :end_date")
+        params["end_date"] = end_date
+
+    where_clause = " AND ".join(conditions)
+
     query = text(
         f"""
-        SELECT *
-        FROM "{schema}"."{table_name}"
-        WHERE symbol = :symbol AND interval = :interval
+        SELECT {cols}
+        FROM "{schema}"."{view_name}"
+        WHERE {where_clause}
         ORDER BY date ASC
         """
     )
@@ -45,12 +65,12 @@ def retrieve_prices(
         df = pd.read_sql_query(
             query,
             conn,
-            params={"symbol": symbol.upper(), "interval": interval},
+            params=params,
             parse_dates=["date"],
         )
 
+    engine.dispose()
     return df
-
 
 
 def save_clean_data(

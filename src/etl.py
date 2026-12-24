@@ -154,6 +154,101 @@ def _ensure_database_exists(db_config: DBConfig) -> None:
     admin_engine.dispose()
 
 
+def _ensure_adjusted_prices_view(
+    conn,
+    schema: str,
+    prices_table: str = "prices_raw",
+    actions_table: str = "corporate_actions",
+    view_name: str = "prices_adjusted",
+) -> None:
+    """Create or replace the prices_adjusted view using the configured schema."""
+    create_view_sql = text(
+        f"""
+        CREATE OR REPLACE VIEW "{schema}"."{view_name}" AS
+        WITH joined_data AS (
+            SELECT
+                p.symbol,
+                p.interval,
+                p.date,
+                p.open,
+                p.high,
+                p.low,
+                p.close,
+                p.volume,
+                COALESCE(ca.dividends, 0)     AS dividends,
+                COALESCE(ca.stock_splits, 0)  AS stock_splits,
+                COALESCE(ca.capital_gains, 0) AS capital_gains,
+                LAG(p.close) OVER (
+                    PARTITION BY p.symbol, p.interval
+                    ORDER BY p.date
+                ) AS prev_close
+            FROM "{schema}"."{prices_table}" p
+            LEFT JOIN "{schema}"."{actions_table}" ca
+                ON p.symbol = ca.symbol
+               AND p.date = ca.date
+        ),
+        event_factors AS (
+            SELECT
+                *,
+                CASE
+                    WHEN stock_splits > 0 THEN 1.0 / stock_splits
+                    ELSE 1.0
+                END AS split_factor_t,
+                CASE
+                    WHEN (dividends + capital_gains) > 0
+                         AND prev_close IS NOT NULL
+                         AND prev_close > (dividends + capital_gains)
+                    THEN (prev_close - (dividends + capital_gains)) / prev_close
+                    ELSE 1.0
+                END AS div_factor_t
+            FROM joined_data
+        ),
+        cumulative_factors AS (
+            SELECT
+                *,
+                COALESCE(
+                    EXP(
+                        SUM(LN(split_factor_t)) OVER (
+                            PARTITION BY symbol, interval
+                            ORDER BY date
+                            ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+                        )
+                    ),
+                    1.0
+                ) AS cum_split_factor,
+                COALESCE(
+                    EXP(
+                        SUM(LN(split_factor_t * div_factor_t)) OVER (
+                            PARTITION BY symbol, interval
+                            ORDER BY date
+                            ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+                        )
+                    ),
+                    1.0
+                ) AS cum_price_factor
+            FROM event_factors
+        )
+        SELECT
+            symbol,
+            interval,
+            date,
+            open   * cum_price_factor AS open,
+            high   * cum_price_factor AS high,
+            low    * cum_price_factor AS low,
+            close  * cum_price_factor AS close,
+            ROUND(volume / cum_split_factor)::BIGINT AS volume,
+            close  AS close_raw,
+            volume AS volume_raw,
+            dividends,
+            stock_splits,
+            capital_gains
+        FROM cumulative_factors
+        ORDER BY symbol, interval, date;
+        """
+    )
+    conn.execute(create_view_sql)
+
+
 def load_prices(
     df: pd.DataFrame,
     prices_table: str = "prices_raw",
@@ -232,6 +327,15 @@ def load_prices(
         conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
         conn.execute(create_prices_sql)
         conn.execute(create_actions_sql)
+
+        # Create view "prices_adjusted" if it doesn't exist yet
+        _ensure_adjusted_prices_view(
+                    conn=conn,
+                    schema=schema,
+                    prices_table=prices_table,
+                    actions_table=actions_table,
+                    view_name="prices_adjusted",
+                )        
 
         # --- 3. Incremental filter & insert for prices_raw ---
         new_prices_chunks = []

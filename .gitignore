@@ -1,12 +1,12 @@
-# Entornos virtuales
+# Environments
 venv/
 .env/
 
-# Archivos de Python
+# Python files
 __pycache__/
 *.pyc
 
-# Configuración local
+# Local config
 *.env
 *.DS_Store
 
@@ -16,8 +16,8 @@ __pycache__/
 # Logs
 *.log
 
-# Datos temporales
+# Temp data
 tmp/
 
-# Carpeta de datos
+# Data folder
 data/
