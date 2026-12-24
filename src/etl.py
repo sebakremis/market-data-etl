@@ -4,10 +4,11 @@ src/etl.py
 ETL pipeline for market price ingestion, technical cleaning, and PostgreSQL loading
 '''
 from typing import Optional
-
+from datetime import date, timedelta
 import pandas as pd
 import yfinance as yf
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import ProgrammingError, OperationalError
 
 from src.config import DBConfig, get_settings
 
@@ -16,25 +17,53 @@ DEFAULT_INTERVAL = settings.default_interval
 DEFAULT_START_DATE = settings.default_start_date
 
 
+def _get_last_loaded_date(
+    symbol: str,
+    interval: str,
+    prices_table: str = "prices_raw",
+    db_config: Optional[DBConfig] = None,
+) -> Optional[date]:
+    """
+    Return the latest stored date in prices_raw for a given (symbol, interval),
+    or None if the database, table, or symbol does not exist yet.
+    """
+    cfg = db_config or settings.db
+    schema = cfg.schema
+
+    try:
+        engine = get_engine(cfg)
+        with engine.connect() as conn:
+            last_date = conn.execute(
+                text(
+                    f"""
+                    SELECT MAX(date)
+                    FROM "{schema}"."{prices_table}"
+                    WHERE symbol = :symbol AND interval = :interval
+                    """
+                ),
+                {"symbol": symbol.upper(), "interval": interval},
+            ).scalar()
+        engine.dispose()
+        return last_date
+    except (ProgrammingError, OperationalError):
+        # Database or table does not exist yet (first run)
+        return None
+
+
 def extract_prices(
     symbol: str = "SPY",
     interval: str = DEFAULT_INTERVAL,
     start_date: str = DEFAULT_START_DATE,
     end_date: Optional[str] = None
 ) -> pd.DataFrame:
-    """Extract adjusted OHLCV prices from yfinance."""
+    """Extract raw OHLCV data from yfinance."""
     ticker = yf.Ticker(symbol)
     df = ticker.history(
         start=start_date,
         end=end_date,
         interval=interval,
-        auto_adjust=True,
+        auto_adjust=False,
     )
-
-    unnecessary_cols = ["Dividends", "Stock Splits", "Capital Gains"]
-    drop_cols = [col for col in unnecessary_cols if col in df.columns]
-    if drop_cols:
-        df = df.drop(columns=drop_cols)
 
     return df
 
@@ -69,7 +98,7 @@ def clean_prices(
     cleaned["interval"] = interval
 
     # Enforce explicit numeric types
-    price_cols = [col for col in ["open", "high", "low", "close"] if col in cleaned.columns]
+    price_cols = [col for col in ["open", "high", "low", "close", "dividends", "stock_splits", "capital_gains"] if col in cleaned.columns]
     for col in price_cols:
         cleaned[col] = pd.to_numeric(cleaned[col], errors="coerce").astype("float64")
 
@@ -90,7 +119,7 @@ def clean_prices(
     cleaned = cleaned.sort_values(by=["symbol", "interval", "date"]).reset_index(drop=True)
 
     # Enforce consistent column order
-    ordered_cols = ["symbol", "interval", "date", "open", "high", "low", "close", "volume"]
+    ordered_cols = ["symbol", "interval", "date", "open", "high", "low", "close", "volume", "dividends", "stock_splits", "capital_gains"]
     existing_cols = [col for col in ordered_cols if col in cleaned.columns]
     return cleaned[existing_cols]
 
@@ -127,28 +156,49 @@ def _ensure_database_exists(db_config: DBConfig) -> None:
 
 def load_prices(
     df: pd.DataFrame,
-    table_name: str = "prices",
+    prices_table: str = "prices_raw",
+    actions_table: str = "corporate_actions",
     db_config: Optional[DBConfig] = None,
-) -> int:
+) -> dict[str, int]:
     """
-    Ensure the target table exists with its primary key and constraints, then
-    replace existing rows for the same (symbol, interval) to avoid
-    discontinuities from retroactive adjustments.
+    Ensure prices_raw and corporate_actions tables exist, then perform an
+    incremental insert of only new rows (date > MAX(date)) per (symbol, interval)
+    without deleting historical data.
     """
     if df.empty:
-        return 0
+        return {prices_table: 0, actions_table: 0}
 
     cfg = db_config or settings.db
     _ensure_database_exists(cfg)
     engine = get_engine(cfg)
     schema = cfg.schema
 
-    symbols = df["symbol"].unique().tolist()
-    intervals = df["interval"].unique().tolist()
+    # --- 1. Split DataFrame into prices_raw and corporate_actions ---
+    price_cols = ["symbol", "interval", "date", "open", "high", "low", "close", "volume"]
+    existing_price_cols = [c for c in price_cols if c in df.columns]
+    prices_df = df[existing_price_cols].copy()
 
-    create_table_sql = text(
+    action_cols = ["dividends", "stock_splits", "capital_gains"]
+    existing_action_cols = [c for c in action_cols if c in df.columns]
+
+    if existing_action_cols:
+        actions_df = df[["symbol", "date"] + existing_action_cols].copy()
+        # Fill NaN with 0.0 and keep only rows with at least one real corporate action
+        for col in existing_action_cols:
+            actions_df[col] = actions_df[col].fillna(0.0)
+        has_action = (actions_df[existing_action_cols] != 0).any(axis=1)
+        actions_df = (
+            actions_df.loc[has_action]
+            .drop_duplicates(subset=["symbol", "date"], keep="last")
+            .copy()
+        )
+    else:
+        actions_df = pd.DataFrame()
+
+    # --- 2. DDL statements ---
+    create_prices_sql = text(
         f"""
-        CREATE TABLE IF NOT EXISTS "{schema}"."{table_name}" (
+        CREATE TABLE IF NOT EXISTS "{schema}"."{prices_table}" (
             symbol   VARCHAR(20)      NOT NULL,
             interval VARCHAR(10)      NOT NULL,
             date     DATE             NOT NULL,
@@ -162,30 +212,93 @@ def load_prices(
         """
     )
 
+    create_actions_sql = text(
+        f"""
+        CREATE TABLE IF NOT EXISTS "{schema}"."{actions_table}" (
+            symbol        VARCHAR(20)      NOT NULL,
+            date          DATE             NOT NULL,
+            dividends     DOUBLE PRECISION NOT NULL DEFAULT 0,
+            stock_splits  DOUBLE PRECISION NOT NULL DEFAULT 0,
+            capital_gains DOUBLE PRECISION NOT NULL DEFAULT 0,
+            PRIMARY KEY (symbol, date)
+        )
+        """
+    )
+
+    inserted_prices = 0
+    inserted_actions = 0
+
     with engine.begin() as conn:
         conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
-        conn.execute(create_table_sql)
+        conn.execute(create_prices_sql)
+        conn.execute(create_actions_sql)
 
-        conn.execute(
-            text(
-                f"""
-                DELETE FROM "{schema}"."{table_name}"
-                WHERE symbol = ANY(:symbols) AND interval = ANY(:intervals)
-                """
-            ),
-            {"symbols": symbols, "intervals": intervals},
-        )
+        # --- 3. Incremental filter & insert for prices_raw ---
+        new_prices_chunks = []
+        for (sym, itv), group in prices_df.groupby(["symbol", "interval"]):
+            last_date = conn.execute(
+                text(
+                    f"""
+                    SELECT MAX(date)
+                    FROM "{schema}"."{prices_table}"
+                    WHERE symbol = :symbol AND interval = :interval
+                    """
+                ),
+                {"symbol": sym, "interval": itv},
+            ).scalar()
 
-        df.to_sql(
-            name=table_name,
-            con=conn,
-            schema=schema,
-            if_exists="append",
-            index=False,
-            method="multi",
-        )
+            if last_date is not None:
+                group = group[group["date"] > last_date]
 
-    return len(df)
+            if not group.empty:
+                new_prices_chunks.append(group)
+
+        if new_prices_chunks:
+            to_insert_prices = pd.concat(new_prices_chunks, ignore_index=True)
+            to_insert_prices.to_sql(
+                name=prices_table,
+                con=conn,
+                schema=schema,
+                if_exists="append",
+                index=False,
+                method="multi",
+            )
+            inserted_prices = len(to_insert_prices)
+
+        # --- 4. Incremental filter & insert for corporate_actions ---
+        if not actions_df.empty:
+            new_actions_chunks = []
+            for sym, group in actions_df.groupby("symbol"):
+                last_action_date = conn.execute(
+                    text(
+                        f"""
+                        SELECT MAX(date)
+                        FROM "{schema}"."{actions_table}"
+                        WHERE symbol = :symbol
+                        """
+                    ),
+                    {"symbol": sym},
+                ).scalar()
+
+                if last_action_date is not None:
+                    group = group[group["date"] > last_action_date]
+
+                if not group.empty:
+                    new_actions_chunks.append(group)
+
+            if new_actions_chunks:
+                to_insert_actions = pd.concat(new_actions_chunks, ignore_index=True)
+                to_insert_actions.to_sql(
+                    name=actions_table,
+                    con=conn,
+                    schema=schema,
+                    if_exists="append",
+                    index=False,
+                    method="multi",
+                )
+                inserted_actions = len(to_insert_actions)
+
+    return {prices_table: inserted_prices, actions_table: inserted_actions}
 
 
 def run_etl(
@@ -193,15 +306,43 @@ def run_etl(
     interval: str = DEFAULT_INTERVAL,
     start_date: str = DEFAULT_START_DATE,
     end_date: Optional[str] = None,
-    table_name: str = "prices",
-) -> int:
-    """Execute the full Extract -> Clean -> Load pipeline."""
+    prices_table: str = "prices_raw",
+    actions_table: str = "corporate_actions",
+    db_config: Optional[DBConfig] = None,
+) -> dict[str, int]:
+    """Execute an incremental Extract -> Clean -> Load pipeline."""
     ticker_symbol = symbol.upper()
+
+    last_date = _get_last_loaded_date(
+        symbol=ticker_symbol,
+        interval=interval,
+        prices_table=prices_table,
+        db_config=db_config,
+    )
+
+    if last_date is not None:
+        effective_start = (last_date + timedelta(days=1)).isoformat()
+        # If the next day is already in the future, there is nothing new to fetch
+        if effective_start > date.today().isoformat():
+            return {prices_table: 0, actions_table: 0}
+        if end_date is not None and effective_start > end_date:
+            return {prices_table: 0, actions_table: 0}
+    else:
+        effective_start = start_date
+
     raw_df = extract_prices(
         symbol=ticker_symbol,
         interval=interval,
-        start_date=start_date,
-        end_date=end_date
+        start_date=effective_start,
+        end_date=end_date,
     )
     cleaned_df = clean_prices(raw_df, symbol=ticker_symbol, interval=interval)
-    return load_prices(cleaned_df, table_name=table_name)
+    return load_prices(
+        cleaned_df,
+        prices_table=prices_table,
+        actions_table=actions_table,
+        db_config=db_config,
+    )
+
+if __name__ == "__main__":
+    run_etl()
