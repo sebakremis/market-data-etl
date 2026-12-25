@@ -1,29 +1,32 @@
 # Market Data ETL
 
-A Python ETL pipeline for extracting historical market price data, corporate actions, and ticker metadata from Yahoo Finance (`yfinance`), applying technical cleaning and normalization, and incrementally loading the data into a local PostgreSQL database.
+A Python ETL pipeline for extracting historical market price data, corporate actions, ticker metadata, and annual financial statements from Yahoo Finance (`yfinance`), applying technical cleaning and normalization, and incrementally loading the data into a local PostgreSQL database.
 
 ## Overview & Functionality
 
 The pipeline follows an incremental **Extract → Clean → Load** architecture:
 
-1. **Incremental Extraction (`extract_info` / `extract_prices` / `run_etl`)**
-   - Checks which requested symbols are missing from the `info` table and fetches their metadata (`symbol`, `country`, `industry`, `sector`, `long_name`) via `yfinance`'s `.info`, skipping symbols already stored.
+1. **Incremental Extraction (`extract_info` / `extract_prices` / `extract_financials` / `run_etl`)**
+   - Checks which requested symbols are missing from the `info` table and fetches their metadata (`symbol`, `country`, `industry`, `sector`, `long_name`, `currency`, `exchange`) via local ETF CSV metadata or `yfinance`'s `.info`, skipping symbols already stored.
    - Queries PostgreSQL in a single batch query for the most recent stored `date` of each requested symbol at the given `interval`.
    - Fetches only new price records per symbol starting from `last_date + 1 day` (or `DEFAULT_START_DATE` on the first run) using `yfinance` with `auto_adjust=False` so raw prices and corporate actions are captured separately.
    - Skips price API requests for symbols that are already up to date.
+   - Extracts annual financial statements (`.income_stmt`, `.balance_sheet`, `.cashflow`) from `yfinance` for the requested symbols, excluding symbols with no financial data (such as ETFs).
 
-2. **Technical Cleaning & Normalization (`clean_prices`)**
+2. **Technical Cleaning & Normalization (`clean_prices` / `clean_financials`)**
    - Flattens MultiIndex columns (if present) and normalizes column names to `snake_case`.
    - Converts `Date`/`Datetime` indexes to UTC calendar `date` values.
-   - Adds `symbol` (uppercase) and `interval` metadata columns.
-   - Enforces explicit numeric types (`float64` for prices and corporate actions; non-negative `int64` for `volume`).
+   - Adds `symbol` (uppercase) and `interval` metadata columns (for prices).
+   - Enforces explicit numeric types (`float64` for prices, corporate actions, and financial metrics; non-negative `int64` for `volume`).
    - Drops rows with missing `date`/`close` or non-positive `close` prices, removes duplicates on `(symbol, interval, date)`, and sorts chronologically.
+   - Transposes annual financial statement DataFrames so fiscal period dates become rows and normalized line items become columns, dropping empty periods and removing duplicates on `(symbol, date)`.
 
-3. **PostgreSQL Loading & Auto-Bootstrapping (`load_info` / `load_prices`)**
+3. **PostgreSQL Loading & Auto-Bootstrapping (`load_info` / `load_prices` / `load_financials`)**
    - Reuses a cached SQLAlchemy connection pool and initializes the target database, schema, tables, and analytical view once per target per process.
    - Inserts metadata for newly seen symbols into `info` without overwriting existing records.
    - Combines cleaned records across all fetched symbols, splits them into raw OHLCV prices (`prices_raw`) and non-zero corporate action events (`corporate_actions`), and loads them in a single transaction.
    - Appends only strictly newer rows (`date > MAX(date)`) in chunks (`chunksize=1000`) without deleting or overwriting historical data.
+   - Dynamically adds any newly encountered normalized metric columns (`DOUBLE PRECISION`) to `income_stmt`, `balance_sheet`, and `cashflow`, and incrementally inserts only new `(symbol, date)` rows.
 
 ## Project Structure
 
@@ -58,6 +61,18 @@ All objects are created inside the schema configured by `DB_SCHEMA`.
 - **`info`** — Ticker metadata sourced from `yfinance` `.info`
   - **Primary Key:** `symbol`
   - **Columns:** `symbol`, `country`, `industry`, `sector`, `long_name`, `currency`, `exchange`
+
+- **`income_stmt`** — Annual income statement data sourced from `yfinance` `.income_stmt`
+  - **Primary Key:** `(symbol, date)`
+  - **Columns:** `symbol`, `date`, plus normalized (`snake_case`) `DOUBLE PRECISION` line item columns added dynamically as new symbols or metrics are loaded. Symbols without financial statements (e.g., ETFs) are excluded.
+
+- **`balance_sheet`** — Annual balance sheet data sourced from `yfinance` `.balance_sheet`
+  - **Primary Key:** `(symbol, date)`
+  - **Columns:** `symbol`, `date`, plus normalized (`snake_case`) `DOUBLE PRECISION` line item columns added dynamically.
+
+- **`cashflow`** — Annual cash flow statement data sourced from `yfinance` `.cashflow`
+  - **Primary Key:** `(symbol, date)`
+  - **Columns:** `symbol`, `date`, plus normalized (`snake_case`) `DOUBLE PRECISION` line item columns added dynamically.
 
 ### Views
 
@@ -133,7 +148,7 @@ inserted = run_etl(
     start_date="2020-01-01",
     end_date=None,
 )
-print(inserted)  # e.g. {'prices_raw': 2500, 'corporate_actions': 40, 'info': 2}
+print(inserted)  # e.g. {'prices_raw': 2500, 'corporate_actions': 40, 'info': 2, 'income_stmt': 8, 'balance_sheet': 8, 'cashflow': 8}
 ```
 
 Or run the default symbol (`SPY`) via:

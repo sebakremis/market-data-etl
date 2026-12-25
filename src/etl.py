@@ -19,12 +19,14 @@ from src.config import DBConfig, ROOT_DIR, Settings, get_settings
 PRICE_TABLE_COLS = ("symbol", "interval", "date", "open", "high", "low", "close", "volume")
 ACTION_VALUE_COLS = ("dividends", "stock_splits", "capital_gains")
 INFO_TABLE_COLS = ("symbol", "country", "industry", "sector", "long_name", "currency", "exchange")
+FINANCIAL_STATEMENTS = ("income_stmt", "balance_sheet", "cashflow")
 NUMERIC_FLOAT_COLS = ("open", "high", "low", "close", *ACTION_VALUE_COLS)
 ORDERED_COLS = (*PRICE_TABLE_COLS, *ACTION_VALUE_COLS)
 INSERT_CHUNKSIZE = 1000
+PG_MAX_IDENTIFIER_LEN = 63
 ETF_METADATA_PATH = ROOT_DIR / "data" / "etf_metadata.csv"
 
-_INITIALIZED_TARGETS: set[tuple[DBConfig, str, str, str, str]] = set()
+_INITIALIZED_TARGETS: set[tuple[DBConfig, str, str, str, str, str, str, str]] = set()
 
 
 @lru_cache(maxsize=1)
@@ -205,6 +207,99 @@ def extract_info(
         )
 
     return pd.DataFrame(records, columns=INFO_TABLE_COLS)
+
+
+def clean_financials(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Transpose a yfinance annual financial statement DataFrame and normalize its schema."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+
+    # Transpose so fiscal period dates become rows and line items become columns
+    cleaned = df.T
+
+    # Flatten MultiIndex columns if present and normalize names to snake_case
+    if isinstance(cleaned.columns, pd.MultiIndex):
+        cleaned.columns = cleaned.columns.get_level_values(0)
+    cleaned.columns = [str(col).strip().lower().replace(" ", "_") for col in cleaned.columns]
+    cleaned.columns.name = None
+    cleaned = cleaned.loc[:, ~cleaned.columns.duplicated(keep="last")]
+
+    # Parse fiscal period dates from the transposed index
+    parsed_dates = pd.to_datetime(cleaned.index, errors="coerce", utc=True)
+    valid_dates = parsed_dates.notna()
+    cleaned = cleaned.loc[valid_dates].reset_index(drop=True)
+    if cleaned.empty:
+        return pd.DataFrame()
+
+    # Enforce float64 on all financial line item columns
+    metric_cols = [col for col in cleaned.columns if col not in ("symbol", "date")]
+    if not metric_cols:
+        return pd.DataFrame()
+
+    cleaned = cleaned[metric_cols].apply(pd.to_numeric, errors="coerce").astype("float64")
+
+    # Drop rows with no financial data at all (e.g., empty ETF or placeholder periods)
+    has_data = cleaned.notna().any(axis=1)
+    cleaned = cleaned.loc[has_data].reset_index(drop=True)
+    if cleaned.empty:
+        return pd.DataFrame()
+
+    # Drop columns that are completely empty for this symbol
+    cleaned = cleaned.dropna(axis=1, how="all")
+
+    meta = pd.DataFrame(
+        {
+            "symbol": symbol.strip().upper(),
+            "date": parsed_dates[valid_dates][has_data.to_numpy()].date,
+        }
+    )
+    cleaned = pd.concat([meta, cleaned], axis=1)
+
+    return (
+        cleaned.drop_duplicates(subset=["symbol", "date"], keep="last")
+        .sort_values(by=["symbol", "date"])
+        .reset_index(drop=True)
+    )
+
+
+def extract_financials(
+    symbols: Union[str, Sequence[str]],
+) -> dict[str, pd.DataFrame]:
+    """
+    Extract annual financial statements (.income_stmt, .balance_sheet, .cashflow)
+    from yfinance for one or more symbols.
+
+    Returns a dict mapping each statement name to its transposed, normalized DataFrame.
+    Symbols with no data (e.g., ETFs) are excluded from the returned DataFrames.
+    """
+    ticker_symbols = _normalize_symbols(symbols)
+    if not ticker_symbols:
+        return {statement: pd.DataFrame() for statement in FINANCIAL_STATEMENTS}
+
+    print(f"Extracting annual financials from yfinance ({len(ticker_symbols)} symbol(s))...")
+
+    statement_frames: dict[str, list[pd.DataFrame]] = {
+        statement: [] for statement in FINANCIAL_STATEMENTS
+    }
+
+    for ticker_symbol in ticker_symbols:
+        ticker = yf.Ticker(ticker_symbol)
+        for statement in FINANCIAL_STATEMENTS:
+            raw_df = getattr(ticker, statement)
+            cleaned_df = clean_financials(raw_df, symbol=ticker_symbol)
+            if not cleaned_df.empty:
+                statement_frames[statement].append(cleaned_df)
+
+    result: dict[str, pd.DataFrame] = {}
+    for statement, frames in statement_frames.items():
+        if not frames:
+            result[statement] = pd.DataFrame()
+        else:
+            combined = pd.concat(frames, ignore_index=True, sort=False)
+            metric_cols = [col for col in combined.columns if col not in ("symbol", "date")]
+            result[statement] = combined[["symbol", "date", *metric_cols]]
+
+    return result
 
 
 def extract_prices(
@@ -393,14 +488,27 @@ def _ensure_adjusted_prices_view(
     conn.execute(create_view_sql)
 
 
+def _quote_ident(identifier: str) -> str:
+    """Safely double-quote a PostgreSQL identifier."""
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _pg_ident_key(identifier: str) -> str:
+    """Return the PostgreSQL-truncated identifier name (63-byte NAMEDATALEN limit)."""
+    return identifier.encode("utf-8")[:PG_MAX_IDENTIFIER_LEN].decode("utf-8", errors="ignore")
+
+
 def _ensure_schema_objects(
     conn,
     schema: str,
     prices_table: str,
     actions_table: str,
     info_table: str,
+    income_stmt_table: str = "income_stmt",
+    balance_sheet_table: str = "balance_sheet",
+    cashflow_table: str = "cashflow",
 ) -> None:
-    """Create the schema, raw tables, info table, and adjusted prices view if needed."""
+    """Create the schema, raw tables, info table, financials tables, and adjusted prices view if needed."""
     conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
     conn.execute(
         text(
@@ -448,6 +556,18 @@ def _ensure_schema_objects(
             """
         )
     )
+    for financials_table in (income_stmt_table, balance_sheet_table, cashflow_table):
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {_quote_ident(schema)}.{_quote_ident(financials_table)} (
+                    symbol VARCHAR(20) NOT NULL,
+                    date   DATE        NOT NULL,
+                    PRIMARY KEY (symbol, date)
+                )
+                """
+            )
+        )
     _ensure_adjusted_prices_view(
         conn=conn,
         schema=schema,
@@ -462,16 +582,37 @@ def _ensure_target_initialized(
     prices_table: str = "prices_raw",
     actions_table: str = "corporate_actions",
     info_table: str = "info",
+    income_stmt_table: str = "income_stmt",
+    balance_sheet_table: str = "balance_sheet",
+    cashflow_table: str = "cashflow",
 ) -> Engine:
     """Ensure database, schema, tables, and view exist once per target per process."""
-    target_key = (db_config, db_config.schema, prices_table, actions_table, info_table)
+    target_key = (
+        db_config,
+        db_config.schema,
+        prices_table,
+        actions_table,
+        info_table,
+        income_stmt_table,
+        balance_sheet_table,
+        cashflow_table,
+    )
     engine = get_engine(db_config)
     if target_key in _INITIALIZED_TARGETS:
         return engine
 
     _ensure_database_exists(db_config)
     with engine.begin() as conn:
-        _ensure_schema_objects(conn, db_config.schema, prices_table, actions_table, info_table)
+        _ensure_schema_objects(
+            conn,
+            db_config.schema,
+            prices_table,
+            actions_table,
+            info_table,
+            income_stmt_table=income_stmt_table,
+            balance_sheet_table=balance_sheet_table,
+            cashflow_table=cashflow_table,
+        )
 
     _INITIALIZED_TARGETS.add(target_key)
     return engine
@@ -625,6 +766,138 @@ def load_prices(
     return {prices_table: inserted_prices, actions_table: inserted_actions}
 
 
+def _sync_financials_columns(
+    conn,
+    schema: str,
+    table: str,
+    columns: Sequence[str],
+) -> None:
+    """Ensure all normalized financial metric columns exist on the target table."""
+    rows = conn.execute(
+        text(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = :schema
+              AND table_name = :table
+            """
+        ),
+        {"schema": schema, "table": table},
+    ).fetchall()
+    existing_cols = {row[0] for row in rows}
+
+    for col in columns:
+        if col in ("symbol", "date"):
+            continue
+        pg_col = _pg_ident_key(col)
+        if pg_col not in existing_cols:
+            conn.execute(
+                text(
+                    f"ALTER TABLE {_quote_ident(schema)}.{_quote_ident(table)} "
+                    f"ADD COLUMN IF NOT EXISTS {_quote_ident(col)} DOUBLE PRECISION"
+                )
+            )
+            existing_cols.add(pg_col)
+
+
+def _insert_new_financial_rows(
+    conn,
+    df: pd.DataFrame,
+    schema: str,
+    table: str,
+) -> int:
+    """Sync missing metric columns and insert only (symbol, date) rows not yet stored."""
+    if df.empty:
+        return 0
+
+    work_df = df.copy()
+    work_df["symbol"] = work_df["symbol"].astype(str).str.strip().str.upper()
+    work_df["date"] = pd.to_datetime(work_df["date"]).dt.date
+    work_df = work_df.drop_duplicates(subset=["symbol", "date"], keep="last")
+
+    symbols = work_df["symbol"].unique().tolist()
+    rows = conn.execute(
+        text(
+            f"""
+            SELECT symbol, date
+            FROM {_quote_ident(schema)}.{_quote_ident(table)}
+            WHERE symbol = ANY(:symbols)
+            """
+        ),
+        {"symbols": symbols},
+    ).fetchall()
+    existing_keys = {(row[0], row[1]) for row in rows}
+
+    is_new = [
+        (sym, dt) not in existing_keys
+        for sym, dt in zip(work_df["symbol"], work_df["date"])
+    ]
+    to_insert = work_df.loc[is_new]
+    if to_insert.empty:
+        return 0
+
+    _sync_financials_columns(conn, schema, table, to_insert.columns)
+
+    safe_chunksize = min(INSERT_CHUNKSIZE, max(1, 30000 // max(len(to_insert.columns), 1)))
+    to_insert.to_sql(
+        name=table,
+        con=conn,
+        schema=schema,
+        if_exists="append",
+        index=False,
+        method="multi",
+        chunksize=safe_chunksize,
+    )
+    return len(to_insert)
+
+
+def load_financials(
+    financials: dict[str, pd.DataFrame],
+    income_stmt_table: str = "income_stmt",
+    balance_sheet_table: str = "balance_sheet",
+    cashflow_table: str = "cashflow",
+    db_config: Optional[DBConfig] = None,
+) -> dict[str, int]:
+    """
+    Ensure annual financial statement tables exist, dynamically add any new
+    metric columns, and incrementally insert new (symbol, date) rows.
+    """
+    table_map = {
+        "income_stmt": income_stmt_table,
+        "balance_sheet": balance_sheet_table,
+        "cashflow": cashflow_table,
+    }
+    counts = {table_name: 0 for table_name in table_map.values()}
+
+    non_empty = {
+        statement: df
+        for statement, df in financials.items()
+        if statement in table_map and df is not None and not df.empty
+    }
+    if not non_empty:
+        return counts
+
+    cfg = db_config or _get_settings().db
+    engine = _ensure_target_initialized(
+        cfg,
+        income_stmt_table=income_stmt_table,
+        balance_sheet_table=balance_sheet_table,
+        cashflow_table=cashflow_table,
+    )
+
+    with engine.begin() as conn:
+        for statement, df in non_empty.items():
+            table_name = table_map[statement]
+            counts[table_name] = _insert_new_financial_rows(
+                conn=conn,
+                df=df,
+                schema=cfg.schema,
+                table=table_name,
+            )
+
+    return counts
+
+
 def run_etl(
     symbols: Union[str, Sequence[str]] = ("SPY",),
     interval: Optional[str] = None,
@@ -635,11 +908,21 @@ def run_etl(
     info_table: str = "info",
     db_config: Optional[DBConfig] = None,
     etf_metadata_path: Optional[Union[str, Path]] = None,
+    income_stmt_table: str = "income_stmt",
+    balance_sheet_table: str = "balance_sheet",
+    cashflow_table: str = "cashflow",
 ) -> dict[str, int]:
     """Execute an incremental Extract -> Clean -> Load pipeline for one or more symbols."""
     ticker_symbols = _normalize_symbols(symbols)
     if not ticker_symbols:
-        return {prices_table: 0, actions_table: 0, info_table: 0}
+        return {
+            prices_table: 0,
+            actions_table: 0,
+            info_table: 0,
+            income_stmt_table: 0,
+            balance_sheet_table: 0,
+            cashflow_table: 0,
+        }
 
     effective_interval = interval or _get_settings().default_interval
 
@@ -698,17 +981,28 @@ def run_etl(
         if not cleaned_df.empty:
             cleaned_dfs.append(cleaned_df)
 
-    if not cleaned_dfs:
-        return {prices_table: 0, actions_table: 0, info_table: inserted_info}
+    if cleaned_dfs:
+        combined_df = pd.concat(cleaned_dfs, ignore_index=True)
+        price_counts = load_prices(
+            combined_df,
+            prices_table=prices_table,
+            actions_table=actions_table,
+            db_config=db_config,
+        )
+    else:
+        price_counts = {prices_table: 0, actions_table: 0}
 
-    combined_df = pd.concat(cleaned_dfs, ignore_index=True)
-    price_counts = load_prices(
-        combined_df,
-        prices_table=prices_table,
-        actions_table=actions_table,
+    # --- 3. Annual financial statements ---
+    financials_dfs = extract_financials(ticker_symbols)
+    financials_counts = load_financials(
+        financials_dfs,
+        income_stmt_table=income_stmt_table,
+        balance_sheet_table=balance_sheet_table,
+        cashflow_table=cashflow_table,
         db_config=db_config,
     )
-    return {**price_counts, info_table: inserted_info}
+
+    return {**price_counts, info_table: inserted_info, **financials_counts}
 
 
 if __name__ == "__main__":
