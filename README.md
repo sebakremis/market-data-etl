@@ -1,0 +1,134 @@
+# Market Data ETL
+
+A Python ETL pipeline for extracting historical market price data and corporate actions from Yahoo Finance (`yfinance`), applying technical cleaning and normalization, and incrementally loading the data into a local PostgreSQL database.
+
+## Overview & Functionality
+
+The pipeline follows an incremental **Extract → Clean → Load** architecture:
+
+1. **Incremental Extraction (`extract_prices` / `run_etl`)**
+   - Queries PostgreSQL for the most recent stored `date` for each `(symbol, interval)` pair.
+   - Fetches only new records starting from `last_date + 1 day` (or `DEFAULT_START_DATE` on the first run) using `yfinance` with `auto_adjust=False` so raw prices and corporate actions are captured separately.
+   - Skips API requests when a ticker is already up to date.
+
+2. **Technical Cleaning & Normalization (`clean_prices`)**
+   - Flattens MultiIndex columns (if present) and normalizes column names to `snake_case`.
+   - Converts `Date`/`Datetime` indexes to UTC calendar `date` values.
+   - Adds `symbol` (uppercase) and `interval` metadata columns.
+   - Enforces explicit numeric types (`float64` for prices and corporate actions; non-negative `int64` for `volume`).
+   - Drops rows with missing `date`/`close` or non-positive `close` prices, removes duplicates on `(symbol, interval, date)`, and sorts chronologically.
+
+3. **PostgreSQL Loading & Auto-Bootstrapping (`load_prices`)**
+   - Automatically creates the target database, schema, tables, and analytical view if they do not exist yet.
+   - Splits cleaned records into raw OHLCV prices (`prices_raw`) and non-zero corporate action events (`corporate_actions`).
+   - Appends only strictly newer rows (`date > MAX(date)`) without deleting or overwriting historical data.
+
+## Project Structure
+
+```text
+market-data-etl/
+├── main.py              # Entry point that runs the ETL pipeline across the ticker watchlist
+├── requirements.txt     # Python dependencies
+├── .env.example         # Template for required environment variables
+├── .gitignore           # Git ignore rules (env files, data folder, caches, etc.)
+└── src/
+    ├── __init__.py      # Marks src as a Python package
+    ├── config.py        # Loads and validates environment variables into typed dataclasses
+    └── etl.py           # Extract, clean, database bootstrap, incremental load, and view DDL
+```
+
+## Database Schema
+
+All objects are created inside the schema configured by `DB_SCHEMA`.
+
+### Tables
+
+- **`prices_raw`** — Raw OHLCV market data
+  - **Primary Key:** `(symbol, interval, date)`
+  - **Columns:** `symbol`, `interval`, `date`, `open`, `high`, `low`, `close` (`> 0`), `volume` (`>= 0`)
+
+- **`corporate_actions`** — Non-zero dividends, stock splits, and capital gains
+  - **Primary Key:** `(symbol, date)`
+  - **Columns:** `symbol`, `date`, `dividends`, `stock_splits`, `capital_gains`
+
+### Views
+
+- **`prices_adjusted`** — Dynamically adjusted historical OHLCV view
+  - Joins `prices_raw` with `corporate_actions` and computes backward cumulative split and dividend/capital-gain adjustment factors using SQL window functions.
+  - Exposes adjusted `open`, `high`, `low`, `close`, and `volume` alongside `close_raw`, `volume_raw`, `dividends`, `stock_splits`, and `capital_gains`.
+
+## Setup
+
+### Prerequisites
+
+- Python 3.9+
+- A running PostgreSQL server (with a user permitted to create databases/schemas if bootstrapping from scratch)
+
+### Installation
+
+1. Create and activate a virtual environment:
+
+   ```bash
+   python -m venv venv
+   source venv/bin/activate      # Linux / macOS
+   # venv\Scripts\activate       # Windows
+   ```
+
+2. Install dependencies:
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. Configure environment variables by copying `.env.example` to `.env`:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Update `.env` with your local settings:
+
+   | Variable | Description | Example |
+   | --- | --- | --- |
+   | `DB_HOST` | PostgreSQL host | `localhost` |
+   | `DB_PORT` | PostgreSQL port | `5432` |
+   | `DB_NAME` | Target database name | `finance` |
+   | `DB_USER` | PostgreSQL username | `your_user` |
+   | `DB_PASSWORD` | PostgreSQL password | `your_password` |
+   | `DB_SCHEMA` | Target database schema | `market_data` |
+   | `DEFAULT_INTERVAL` | Default `yfinance` bar interval | `1d` |
+   | `DEFAULT_START_DATE` | Default start date (`YYYY-MM-DD`) for initial loads | `2006-01-03` |
+
+## Usage
+
+### Run the Watchlist Pipeline
+
+Execute `main.py` from the repository root to incrementally update all symbols defined in `tickers_watchlist`:
+
+```bash
+python main.py
+```
+
+To add or remove tickers, edit `tickers_watchlist` in `main.py`.
+
+### Run for a Specific Symbol
+
+You can also invoke `run_etl` directly from Python with custom parameters:
+
+```python
+from src.etl import run_etl
+
+inserted = run_etl(
+    symbol="AAPL",
+    interval="1d",
+    start_date="2020-01-01",
+    end_date=None,
+)
+print(inserted)  # e.g. {'prices_raw': 1250, 'corporate_actions': 20}
+```
+
+Or run the default symbol (`SPY`) via:
+
+```bash
+python -m src.etl
+```

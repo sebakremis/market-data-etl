@@ -36,7 +36,6 @@ class DBConfig:
 @dataclass(frozen=True)
 class Settings:
     db: DBConfig
-    data_lake_dir: Path
     default_interval: str
     default_start_date: str
 
@@ -54,15 +53,11 @@ def get_settings() -> Settings:
         schema=_get_required_env("DB_SCHEMA"),
     )
 
-    data_lake_dir = Path(_get_required_env("DATA_LAKE_DIR")).expanduser().resolve()
-    data_lake_dir.mkdir(parents=True, exist_ok=True)
-
     default_interval = _get_required_env("DEFAULT_INTERVAL")
     default_start_date = _get_required_env("DEFAULT_START_DATE")
 
     return Settings(
         db=db_config, 
-        data_lake_dir=data_lake_dir,
         default_interval=default_interval,
         default_start_date=default_start_date
         )
