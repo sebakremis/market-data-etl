@@ -7,9 +7,9 @@ A Python ETL pipeline for extracting historical market price data and corporate 
 The pipeline follows an incremental **Extract → Clean → Load** architecture:
 
 1. **Incremental Extraction (`extract_prices` / `run_etl`)**
-   - Queries PostgreSQL for the most recent stored `date` for each `(symbol, interval)` pair.
-   - Fetches only new records starting from `last_date + 1 day` (or `DEFAULT_START_DATE` on the first run) using `yfinance` with `auto_adjust=False` so raw prices and corporate actions are captured separately.
-   - Skips API requests when a ticker is already up to date.
+   - Queries PostgreSQL in a single batch query for the most recent stored `date` of each requested symbol at the given `interval`.
+   - Fetches only new records per symbol starting from `last_date + 1 day` (or `DEFAULT_START_DATE` on the first run) using `yfinance` with `auto_adjust=False` so raw prices and corporate actions are captured separately.
+   - Skips API requests for symbols that are already up to date.
 
 2. **Technical Cleaning & Normalization (`clean_prices`)**
    - Flattens MultiIndex columns (if present) and normalizes column names to `snake_case`.
@@ -19,9 +19,9 @@ The pipeline follows an incremental **Extract → Clean → Load** architecture:
    - Drops rows with missing `date`/`close` or non-positive `close` prices, removes duplicates on `(symbol, interval, date)`, and sorts chronologically.
 
 3. **PostgreSQL Loading & Auto-Bootstrapping (`load_prices`)**
-   - Automatically creates the target database, schema, tables, and analytical view if they do not exist yet.
-   - Splits cleaned records into raw OHLCV prices (`prices_raw`) and non-zero corporate action events (`corporate_actions`).
-   - Appends only strictly newer rows (`date > MAX(date)`) without deleting or overwriting historical data.
+   - Reuses a cached SQLAlchemy connection pool and initializes the target database, schema, tables, and analytical view once per target per process.
+   - Combines cleaned records across all fetched symbols, splits them into raw OHLCV prices (`prices_raw`) and non-zero corporate action events (`corporate_actions`), and loads them in a single transaction.
+   - Appends only strictly newer rows (`date > MAX(date)`) in chunks (`chunksize=1000`) without deleting or overwriting historical data.
 
 ## Project Structure
 
@@ -56,6 +56,7 @@ All objects are created inside the schema configured by `DB_SCHEMA`.
 - **`prices_adjusted`** — Dynamically adjusted historical OHLCV view
   - Joins `prices_raw` with `corporate_actions` and computes backward cumulative split and dividend/capital-gain adjustment factors using SQL window functions.
   - Exposes adjusted `open`, `high`, `low`, `close`, and `volume` alongside `close_raw`, `volume_raw`, `dividends`, `stock_splits`, and `capital_gains`.
+  - Does not enforce an embedded `ORDER BY` for query efficiency; add `ORDER BY symbol, interval, date` in downstream `SELECT` queries when sorted output is needed.
 
 ## Setup
 
@@ -111,20 +112,20 @@ python main.py
 
 To add or remove tickers, edit `tickers_watchlist` in `main.py`.
 
-### Run for a Specific Symbol
+### Run for Custom Symbols
 
-You can also invoke `run_etl` directly from Python with custom parameters:
+You can also invoke `run_etl` directly from Python with a list of symbols (or a single symbol string) and custom parameters:
 
 ```python
 from src.etl import run_etl
 
 inserted = run_etl(
-    symbol="AAPL",
+    symbols=["AAPL", "MSFT"],
     interval="1d",
     start_date="2020-01-01",
     end_date=None,
 )
-print(inserted)  # e.g. {'prices_raw': 1250, 'corporate_actions': 20}
+print(inserted)  # e.g. {'prices_raw': 2500, 'corporate_actions': 40}
 ```
 
 Or run the default symbol (`SPY`) via:

@@ -20,8 +20,10 @@ tickers_watchlist = [
 ]
 
 def main():
-    for ticker in tickers_watchlist:
-        run_etl(symbol=ticker)
+    inserted = run_etl(symbols=tickers_watchlist)
+    print("ETL completed. Rows inserted:")
+    for table, count in inserted.items():
+        print(f"  - {table}: {count}")
 
 
 if __name__ == "__main__":
