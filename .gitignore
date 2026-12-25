@@ -19,6 +19,3 @@ __pycache__/
 
 # Temp data
 tmp/
-
-# Data folder
-data/

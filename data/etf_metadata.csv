@@ -1,0 +1,13 @@
+symbol,country,industry,sector,long_name,currency,exchange
+SPY,United States,Broad Market / Large Cap,Diversified Equity,SPDR S&P 500 ETF Trust,USD,PCX
+EWZ,Brazil,Broad Market / Large & Mid Cap,Diversified Equity,iShares MSCI Brazil ETF,USD,PCX
+QQQ,United States,Large Cap Growth / Nasdaq-100,Technology,Invesco QQQ Trust,USD,NMS
+VOO,United States,Broad Market / Large Cap,Diversified Equity,Vanguard S&P 500 ETF,USD,PCX
+VTI,United States,Total Stock Market,Diversified Equity,Vanguard Total Stock Market ETF,USD,PCX
+EEM,Emerging Markets,Emerging Markets Large & Mid Cap,Diversified Equity,iShares MSCI Emerging Markets ETF,USD,PCX
+EFA,Developed Markets ex-US,Developed Markets Large & Mid Cap,Diversified Equity,iShares MSCI EAFE ETF,USD,PCX
+GLD,Global,Physical Gold Bullion,Commodities,SPDR Gold Shares,USD,PCX
+TLT,United States,Long-Term Government Bonds,Fixed Income,iShares 20+ Year Treasury Bond ETF,USD,NMS
+XLF,United States,"Banks, Insurance & Financial Services",Financial Services,Financial Select Sector SPDR Fund,USD,PCX
+XLE,United States,"Oil, Gas & Consumable Fuels",Energy,Energy Select Sector SPDR Fund,USD,PCX
+VNQ,United States,Equity Real Estate Investment Trusts (REITs),Real Estate,Vanguard Real Estate ETF,USD,PCX

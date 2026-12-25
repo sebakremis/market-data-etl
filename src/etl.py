@@ -5,6 +5,7 @@ ETL pipeline for market price ingestion, technical cleaning, and PostgreSQL load
 '''
 from datetime import date, timedelta
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional, Sequence, Union
 
 import pandas as pd
@@ -13,7 +14,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-from src.config import DBConfig, Settings, get_settings
+from src.config import DBConfig, ROOT_DIR, Settings, get_settings
 
 PRICE_TABLE_COLS = ("symbol", "interval", "date", "open", "high", "low", "close", "volume")
 ACTION_VALUE_COLS = ("dividends", "stock_splits", "capital_gains")
@@ -21,6 +22,7 @@ INFO_TABLE_COLS = ("symbol", "country", "industry", "sector", "long_name", "curr
 NUMERIC_FLOAT_COLS = ("open", "high", "low", "close", *ACTION_VALUE_COLS)
 ORDERED_COLS = (*PRICE_TABLE_COLS, *ACTION_VALUE_COLS)
 INSERT_CHUNKSIZE = 1000
+ETF_METADATA_PATH = ROOT_DIR / "data" / "etf_metadata.csv"
 
 _INITIALIZED_TARGETS: set[tuple[DBConfig, str, str, str, str]] = set()
 
@@ -123,17 +125,72 @@ def _get_existing_info_symbols(
         return set()
 
 
-def extract_info(symbols: Union[str, Sequence[str]]) -> pd.DataFrame:
+def _clean_optional_str(value: object) -> Optional[str]:
+    """Return a stripped non-empty string, or None for missing/blank values."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _load_etf_metadata(
+    etf_metadata_path: Optional[Union[str, Path]] = None,
+) -> dict[str, dict[str, Optional[str]]]:
     """
-    Extract ticker metadata fields (symbol, country, industry, sector, long_name, currency, exchange) via yfinance .info.
+    Load ETF metadata from CSV into a mapping of uppercase symbol -> metadata fields.
+    Returns an empty dict if the CSV file does not exist or has no valid rows.
+    """
+    path = Path(etf_metadata_path) if etf_metadata_path is not None else ETF_METADATA_PATH
+    if not path.is_file():
+        return {}
+
+    df = pd.read_csv(path, dtype=str)
+    df.columns = [str(col).strip().lower() for col in df.columns]
+    if df.empty or "symbol" not in df.columns:
+        return {}
+
+    metadata_by_symbol: dict[str, dict[str, Optional[str]]] = {}
+    value_cols = [col for col in INFO_TABLE_COLS if col != "symbol"]
+    for row in df.to_dict(orient="records"):
+        symbol = _clean_optional_str(row.get("symbol"))
+        if not symbol:
+            continue
+        symbol = symbol.upper()
+        metadata_by_symbol[symbol] = {
+            "symbol": symbol,
+            **{col: _clean_optional_str(row.get(col)) for col in value_cols},
+        }
+
+    return metadata_by_symbol
+
+
+def extract_info(
+    symbols: Union[str, Sequence[str]],
+    etf_metadata_path: Optional[Union[str, Path]] = None,
+) -> pd.DataFrame:
+    """
+    Extract ticker metadata fields (symbol, country, industry, sector, long_name, currency, exchange).
+    Symbols present in the local ETF metadata CSV are loaded from file instead of yfinance.
     """
     ticker_symbols = _normalize_symbols(symbols)
     if not ticker_symbols:
         return pd.DataFrame(columns=INFO_TABLE_COLS)
 
+    etf_metadata = _load_etf_metadata(etf_metadata_path)
+    etf_symbols = [s for s in ticker_symbols if s in etf_metadata]
+    yf_symbols = [s for s in ticker_symbols if s not in etf_metadata]
+
+    if etf_symbols:
+        print(f"Loading ETF metadata from CSV ({len(etf_symbols)} symbol(s))...")
+    if yf_symbols:
+        print(f"Extracting metadata from yfinance ({len(yf_symbols)} symbol(s))...")
+
     records = []
-    print("Extracting metadata from yfinance...")
     for ticker_symbol in ticker_symbols:
+        if ticker_symbol in etf_metadata:
+            records.append(etf_metadata[ticker_symbol])
+            continue
+
         raw_info = yf.Ticker(ticker_symbol).info or {}
         records.append(
             {
@@ -577,6 +634,7 @@ def run_etl(
     actions_table: str = "corporate_actions",
     info_table: str = "info",
     db_config: Optional[DBConfig] = None,
+    etf_metadata_path: Optional[Union[str, Path]] = None,
 ) -> dict[str, int]:
     """Execute an incremental Extract -> Clean -> Load pipeline for one or more symbols."""
     ticker_symbols = _normalize_symbols(symbols)
@@ -593,7 +651,10 @@ def run_etl(
     )
     missing_info_symbols = [s for s in ticker_symbols if s not in existing_info_symbols]
     if missing_info_symbols:
-        info_df = extract_info(missing_info_symbols)
+        info_df = extract_info(
+            missing_info_symbols,
+            etf_metadata_path=etf_metadata_path,
+        )
         inserted_info = load_info(info_df, info_table=info_table, db_config=db_config)
     else:
         inserted_info = 0
