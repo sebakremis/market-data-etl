@@ -17,11 +17,12 @@ from src.config import DBConfig, Settings, get_settings
 
 PRICE_TABLE_COLS = ("symbol", "interval", "date", "open", "high", "low", "close", "volume")
 ACTION_VALUE_COLS = ("dividends", "stock_splits", "capital_gains")
+INFO_TABLE_COLS = ("symbol", "country", "industry", "sector", "long_name")
 NUMERIC_FLOAT_COLS = ("open", "high", "low", "close", *ACTION_VALUE_COLS)
 ORDERED_COLS = (*PRICE_TABLE_COLS, *ACTION_VALUE_COLS)
 INSERT_CHUNKSIZE = 1000
 
-_INITIALIZED_TARGETS: set[tuple[DBConfig, str, str, str]] = set()
+_INITIALIZED_TARGETS: set[tuple[DBConfig, str, str, str, str]] = set()
 
 
 @lru_cache(maxsize=1)
@@ -87,6 +88,62 @@ def _get_last_loaded_dates(
     except (ProgrammingError, OperationalError):
         # Database or table does not exist yet (first run)
         return {}
+
+
+def _get_existing_info_symbols(
+    symbols: Sequence[str],
+    info_table: str = "info",
+    db_config: Optional[DBConfig] = None,
+) -> set[str]:
+    """
+    Return the subset of symbols already present in the info table,
+    or an empty set if the database or table does not exist yet.
+    """
+    if not symbols:
+        return set()
+
+    cfg = db_config or _get_settings().db
+
+    try:
+        engine = get_engine(cfg)
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    f"""
+                    SELECT symbol
+                    FROM "{cfg.schema}"."{info_table}"
+                    WHERE symbol = ANY(:symbols)
+                    """
+                ),
+                {"symbols": list(symbols)},
+            ).fetchall()
+        return {row[0] for row in rows}
+    except (ProgrammingError, OperationalError):
+        # Database or table does not exist yet (first run)
+        return set()
+
+
+def extract_info(symbols: Union[str, Sequence[str]]) -> pd.DataFrame:
+    """Extract ticker metadata fields (symbol, country, industry, sector, long_name) via yfinance .info."""
+    ticker_symbols = _normalize_symbols(symbols)
+    if not ticker_symbols:
+        return pd.DataFrame(columns=INFO_TABLE_COLS)
+
+    records = []
+    print("Extracting metadata from yfinance...")
+    for ticker_symbol in ticker_symbols:
+        raw_info = yf.Ticker(ticker_symbol).info or {}
+        records.append(
+            {
+                "symbol": ticker_symbol,
+                "country": raw_info.get("country"),
+                "industry": raw_info.get("industry"),
+                "sector": raw_info.get("sector"),
+                "long_name": raw_info.get("longName"),
+            }
+        )
+
+    return pd.DataFrame(records, columns=INFO_TABLE_COLS)
 
 
 def extract_prices(
@@ -280,8 +337,9 @@ def _ensure_schema_objects(
     schema: str,
     prices_table: str,
     actions_table: str,
+    info_table: str,
 ) -> None:
-    """Create the schema, raw tables, and adjusted prices view if needed."""
+    """Create the schema, raw tables, info table, and adjusted prices view if needed."""
     conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
     conn.execute(
         text(
@@ -314,6 +372,19 @@ def _ensure_schema_objects(
             """
         )
     )
+    conn.execute(
+        text(
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema}"."{info_table}" (
+                symbol    VARCHAR(20) PRIMARY KEY,
+                country   TEXT,
+                industry  TEXT,
+                sector    TEXT,
+                long_name TEXT
+            )
+            """
+        )
+    )
     _ensure_adjusted_prices_view(
         conn=conn,
         schema=schema,
@@ -325,18 +396,19 @@ def _ensure_schema_objects(
 
 def _ensure_target_initialized(
     db_config: DBConfig,
-    prices_table: str,
-    actions_table: str,
+    prices_table: str = "prices_raw",
+    actions_table: str = "corporate_actions",
+    info_table: str = "info",
 ) -> Engine:
     """Ensure database, schema, tables, and view exist once per target per process."""
-    target_key = (db_config, db_config.schema, prices_table, actions_table)
+    target_key = (db_config, db_config.schema, prices_table, actions_table, info_table)
     engine = get_engine(db_config)
     if target_key in _INITIALIZED_TARGETS:
         return engine
 
     _ensure_database_exists(db_config)
     with engine.begin() as conn:
-        _ensure_schema_objects(conn, db_config.schema, prices_table, actions_table)
+        _ensure_schema_objects(conn, db_config.schema, prices_table, actions_table, info_table)
 
     _INITIALIZED_TARGETS.add(target_key)
     return engine
@@ -411,6 +483,54 @@ def _insert_incremental(
     return len(to_insert)
 
 
+def load_info(
+    df: pd.DataFrame,
+    info_table: str = "info",
+    db_config: Optional[DBConfig] = None,
+) -> int:
+    """
+    Ensure the info table exists and insert metadata rows for symbols
+    not yet stored in PostgreSQL.
+    """
+    if df.empty:
+        return 0
+
+    cfg = db_config or _get_settings().db
+    engine = _ensure_target_initialized(cfg, info_table=info_table)
+
+    info_df = df[[c for c in INFO_TABLE_COLS if c in df.columns]].copy()
+    info_df["symbol"] = info_df["symbol"].astype(str).str.strip().str.upper()
+    info_df = info_df.drop_duplicates(subset=["symbol"], keep="last")
+
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                f"""
+                SELECT symbol
+                FROM "{cfg.schema}"."{info_table}"
+                WHERE symbol = ANY(:symbols)
+                """
+            ),
+            {"symbols": info_df["symbol"].tolist()},
+        ).fetchall()
+        existing = {row[0] for row in rows}
+
+        to_insert = info_df[~info_df["symbol"].isin(existing)]
+        if to_insert.empty:
+            return 0
+
+        to_insert.to_sql(
+            name=info_table,
+            con=conn,
+            schema=cfg.schema,
+            if_exists="append",
+            index=False,
+            method="multi",
+            chunksize=INSERT_CHUNKSIZE,
+        )
+        return len(to_insert)
+
+
 def load_prices(
     df: pd.DataFrame,
     prices_table: str = "prices_raw",
@@ -426,7 +546,9 @@ def load_prices(
         return {prices_table: 0, actions_table: 0}
 
     cfg = db_config or _get_settings().db
-    engine = _ensure_target_initialized(cfg, prices_table, actions_table)
+    engine = _ensure_target_initialized(
+        cfg, prices_table=prices_table, actions_table=actions_table
+    )
     prices_df, actions_df = _split_prices_and_actions(df)
 
     with engine.begin() as conn:
@@ -447,14 +569,30 @@ def run_etl(
     end_date: Optional[str] = None,
     prices_table: str = "prices_raw",
     actions_table: str = "corporate_actions",
+    info_table: str = "info",
     db_config: Optional[DBConfig] = None,
 ) -> dict[str, int]:
     """Execute an incremental Extract -> Clean -> Load pipeline for one or more symbols."""
     ticker_symbols = _normalize_symbols(symbols)
     if not ticker_symbols:
-        return {prices_table: 0, actions_table: 0}
+        return {prices_table: 0, actions_table: 0, info_table: 0}
 
     effective_interval = interval or _get_settings().default_interval
+
+    # --- 1. Ticker metadata (info) ---
+    existing_info_symbols = _get_existing_info_symbols(
+        symbols=ticker_symbols,
+        info_table=info_table,
+        db_config=db_config,
+    )
+    missing_info_symbols = [s for s in ticker_symbols if s not in existing_info_symbols]
+    if missing_info_symbols:
+        info_df = extract_info(missing_info_symbols)
+        inserted_info = load_info(info_df, info_table=info_table, db_config=db_config)
+    else:
+        inserted_info = 0
+
+    # --- 2. Historical prices & corporate actions ---
     last_dates = _get_last_loaded_dates(
         symbols=ticker_symbols,
         interval=effective_interval,
@@ -467,6 +605,7 @@ def run_etl(
     default_start: Optional[str] = None
     cleaned_dfs: list[pd.DataFrame] = []
 
+    print("Extracting prices from yfinance...")
     for ticker_symbol in ticker_symbols:
         last_date = last_dates.get(ticker_symbol)
         if last_date is not None:
@@ -493,15 +632,16 @@ def run_etl(
             cleaned_dfs.append(cleaned_df)
 
     if not cleaned_dfs:
-        return {prices_table: 0, actions_table: 0}
+        return {prices_table: 0, actions_table: 0, info_table: inserted_info}
 
     combined_df = pd.concat(cleaned_dfs, ignore_index=True)
-    return load_prices(
+    price_counts = load_prices(
         combined_df,
         prices_table=prices_table,
         actions_table=actions_table,
         db_config=db_config,
     )
+    return {**price_counts, info_table: inserted_info}
 
 
 if __name__ == "__main__":
