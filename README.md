@@ -38,7 +38,7 @@ market-data-etl/
     ├── config.py        # Loads and validates environment variables into typed dataclasses
     └── etl.py           # Extract, clean, database bootstrap, incremental load, and view DDL
 └── data/
-    ├── etf_metadata.csv # Metadata for some ETFs to fill missing data from yfinance.
+    └── etf_metadata.csv # Metadata for some ETFs to fill missing data from yfinance.
 ```
 
 ## Database Schema
