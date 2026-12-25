@@ -32,11 +32,13 @@ market-data-etl/
 ├── main.py              # Entry point that runs the ETL pipeline across the ticker watchlist
 ├── requirements.txt     # Python dependencies
 ├── .env.example         # Template for required environment variables
-├── .gitignore           # Git ignore rules (env files, data folder, caches, etc.)
+├── .gitignore           # Git ignore rules (env files, caches, etc.)
 └── src/
     ├── __init__.py      # Marks src as a Python package
     ├── config.py        # Loads and validates environment variables into typed dataclasses
     └── etl.py           # Extract, clean, database bootstrap, incremental load, and view DDL
+└── data/
+    ├── etf_metadata.csv # Metadata for some ETFs to fill missing data from yfinance.
 ```
 
 ## Database Schema
