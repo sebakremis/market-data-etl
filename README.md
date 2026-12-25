@@ -55,7 +55,7 @@ All objects are created inside the schema configured by `DB_SCHEMA`.
 
 - **`info`** — Ticker metadata sourced from `yfinance` `.info`
   - **Primary Key:** `symbol`
-  - **Columns:** `symbol`, `country`, `industry`, `sector`, `long_name` (renamed from `longName`; metadata fields are nullable for instruments such as ETFs that omit them)
+  - **Columns:** `symbol`, `country`, `industry`, `sector`, `long_name`, `currency`, `exchange`
 
 ### Views
 

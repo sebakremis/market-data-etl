@@ -17,7 +17,7 @@ from src.config import DBConfig, Settings, get_settings
 
 PRICE_TABLE_COLS = ("symbol", "interval", "date", "open", "high", "low", "close", "volume")
 ACTION_VALUE_COLS = ("dividends", "stock_splits", "capital_gains")
-INFO_TABLE_COLS = ("symbol", "country", "industry", "sector", "long_name")
+INFO_TABLE_COLS = ("symbol", "country", "industry", "sector", "long_name", "currency", "exchange")
 NUMERIC_FLOAT_COLS = ("open", "high", "low", "close", *ACTION_VALUE_COLS)
 ORDERED_COLS = (*PRICE_TABLE_COLS, *ACTION_VALUE_COLS)
 INSERT_CHUNKSIZE = 1000
@@ -124,7 +124,9 @@ def _get_existing_info_symbols(
 
 
 def extract_info(symbols: Union[str, Sequence[str]]) -> pd.DataFrame:
-    """Extract ticker metadata fields (symbol, country, industry, sector, long_name) via yfinance .info."""
+    """
+    Extract ticker metadata fields (symbol, country, industry, sector, long_name, currency, exchange) via yfinance .info.
+    """
     ticker_symbols = _normalize_symbols(symbols)
     if not ticker_symbols:
         return pd.DataFrame(columns=INFO_TABLE_COLS)
@@ -140,6 +142,8 @@ def extract_info(symbols: Union[str, Sequence[str]]) -> pd.DataFrame:
                 "industry": raw_info.get("industry"),
                 "sector": raw_info.get("sector"),
                 "long_name": raw_info.get("longName"),
+                "currency": raw_info.get("currency"),
+                "exchange": raw_info.get("fullExchangeName"),
             }
         )
 
@@ -380,7 +384,9 @@ def _ensure_schema_objects(
                 country   TEXT,
                 industry  TEXT,
                 sector    TEXT,
-                long_name TEXT
+                long_name TEXT,
+                currency  TEXT,
+                exchange  TEXT
             )
             """
         )
