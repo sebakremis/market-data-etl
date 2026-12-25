@@ -1,13 +1,11 @@
 '''
 main.py
 
-Main app for executing the complete pipe.
+Main app for executing the ETL pipeline.
 '''
-import argparse
 
-from etl import main as extraer
-from preprocessing import main as transformar
-from src.cat_modeling import main as modelar, get_parser as parser_modelado
+from src.etl import run_etl
+
 
 tickers_watchlist = [
     'EWZ',
@@ -21,21 +19,10 @@ tickers_watchlist = [
     'VIST'
 ]
 
-def parse_cli():
-    # Se reutiliza el parser de modelado que cubre todos los flags
-    parser = argparse.ArgumentParser(
-        parents=[parser_modelado()],
-        description="Pipeline completo",
-    )
-    return parser.parse_args()
-
 def main():
-    args = parse_cli()
+    for ticker in tickers_watchlist:
+        run_etl(symbol=ticker)
 
-    # Cada fase recibe lo que necesita
-    extraer(simbolo=args.simbolo, intervalo=args.intervalo)
-    transformar(simbolo=args.simbolo, intervalo=args.intervalo)
-    modelar(simbolo=args.simbolo,intervalo=args.intervalo, evaluar=args.evaluar)
 
 if __name__ == "__main__":
     main()
